@@ -1,213 +1,241 @@
-// Cars: one arcade physics model shared by the player and the rivals, and
-// the AI that drives the rivals. A car keeps a velocity vector; steering
-// turns its heading, grip bleeds the sideways slide away, and the track
-// walls push back with a scrape. Progress along the centreline is what a
-// lap, a position and the finish line are all measured from.
+// Car physics (an arcade velocity model) and the rival AI that drives it.
+// Pure logic: no DOM, no canvas, so a race can be simulated headlessly.
+// `fx` collects the visual effects a step spawns (tyre marks, dust, sparks);
+// it is visual only and never feeds back into the physics.
 
-import { nearestSample, indexDelta, curvatureAhead, pointAhead } from './track.js';
-import { RACE } from './config.js';
+import { LAPS } from './config.js';
+import { wrapAngle } from './track.js';
 
-export const CAR_LENGTH = 46;
-export const CAR_WIDTH = 24;
+/** Clamp a value into [min, max]. */
+export function clamp(v, min, max) {
+  return v < min ? min : v > max ? max : v;
+}
 
-export function makeCar(spec, x, y, heading) {
+/** A car's speed along the direction it points. */
+export function forwardSpeed(car) {
+  return car.vx * Math.cos(car.angle) + car.vy * Math.sin(car.angle);
+}
+
+/** A car's speed over the ground, whatever its direction. */
+export function speedOf(car) {
+  return Math.hypot(car.vx, car.vy);
+}
+
+/**
+ * A car on the grid. `spec` is a CARS entry plus a display name; (x, y) is
+ * its grid slot and `angle` the track direction there.
+ */
+export function makeCar(spec, x, y, angle) {
   return {
-    spec,
+    name: spec.name,
+    color: spec.color,
+    carId: spec.carId,
+    topSpeed: spec.topSpeed,
+    accel: spec.accel,
+    grip: spec.grip,
+    launch: spec.launch,
     x,
     y,
-    heading,
+    angle,
     vx: 0,
     vy: 0,
-    // Centreline bookkeeping: the nearest sample and the continuous
-    // progress along the track, in pixels.
-    sample: 0,
-    progress: 0,
+    steerVis: 0,
+    lapsDone: 0,
     lap: 1,
+    dist: 0,
+    totalDist: 0,
+    lapStart: 0,
+    lapTimes: [],
+    bestLap: Infinity,
     finished: false,
     finishTime: 0,
-    lapTimes: [],
-    lapStart: 0,
     offTrack: false,
-    sliding: false,
-    scrape: 0,
-    // Skid-mark trail: recent rear-axle points, drawn faintly behind.
-    trail: [],
+    drifting: false,
+    scraping: false,
+    lastIndex: 0,
+    maxIndex: 0,
   };
 }
 
-function wrapAngle(a) {
-  while (a > Math.PI) a -= 2 * Math.PI;
-  while (a < -Math.PI) a += 2 * Math.PI;
-  return a;
-}
+/**
+ * Advance one car by `dt` seconds. `input` is { steer: -1..1, throttle: 0..1,
+ * brake: 0..1 }. `time` is the race clock, used for lap timing. `fx` is an
+ * optional { marks, dust, sparks } sink for visual effects, and `rng` an
+ * optional seeded random source for them.
+ */
+export function stepCar(car, input, track, dt, time, fx, rng) {
+  const fxSink = fx || null;
+  const rand = rng || Math.random;
+  const fwdX = Math.cos(car.angle);
+  const fwdY = Math.sin(car.angle);
+  const rgtX = -fwdY;
+  const rgtY = fwdX;
+  let vf = car.vx * fwdX + car.vy * fwdY;
+  let vl = car.vx * rgtX + car.vy * rgtY;
+  const spd = Math.abs(vf);
 
-// One physics step. `drive` is { throttle 0..1, brake bool, steer -1..1 }.
-export function stepCar(car, drive, track, dt, time) {
-  const s = car.spec;
-  const fx = Math.cos(car.heading);
-  const fy = Math.sin(car.heading);
-  // Split velocity into forward and sideways parts.
-  let forward = car.vx * fx + car.vy * fy;
-  let sideX = car.vx - forward * fx;
-  let sideY = car.vy - forward * fy;
+  // Steering: full lock only at middling speed, less when crawling or flat out.
+  const authority =
+    clamp(spd / 90, 0, 1) * (1 - Math.min(0.5, (spd / car.topSpeed) * 0.55));
+  const turn = input.steer * 2.6 * authority * (vf < 0 ? -1 : 1);
+  car.angle += turn * dt;
+  car.steerVis += (input.steer - car.steerVis) * Math.min(1, dt * 10);
 
-  if (drive.throttle > 0) {
-    forward += s.accel * drive.throttle * dt * (1 - Math.max(0, forward) / (s.topSpeed * 1.06));
+  // Engine: acceleration tapers near top speed; launch helps off the line.
+  if (input.throttle > 0) {
+    const taper = Math.max(0, 1 - vf / car.topSpeed);
+    const launchBoost = 1 + (car.launch - 1) * Math.max(0, 1 - spd / car.topSpeed);
+    vf += car.accel * input.throttle * (0.35 + 0.65 * taper) * launchBoost * dt;
   }
-  if (drive.brake) {
-    if (forward > 20) forward -= s.brake * dt;
-    else forward -= s.accel * 0.55 * dt; // reverse, capped below
-    if (forward < -140) forward = -140;
+  // Brake, and reverse (capped) when nearly stopped and still braking.
+  if (input.brake > 0) {
+    if (vf > 12) vf -= 620 * input.brake * dt;
+    else vf -= 260 * input.brake * dt;
+    if (vf < -90) vf = -90;
   }
-  // Steering bites harder the faster the car goes, then fades near the top.
-  const speedRatio = Math.min(1, Math.abs(forward) / s.topSpeed);
-  const steerAuthority = 0.35 + 0.65 * Math.min(1, speedRatio * 1.6);
-  const gripScale = car.offTrack ? 0.55 : 1;
-  car.heading += drive.steer * s.steer * steerAuthority * gripScale * dt * (forward >= 0 ? 1 : -1) * Math.min(1, 0.25 + speedRatio);
+  // Drag and rolling resistance.
+  vf -= vf * 0.22 * dt;
+  vf -= Math.sign(vf) * Math.min(Math.abs(vf), 14 * dt);
 
-  // Grip: sideways velocity decays toward the heading; a loose car slides.
-  const gripRate = s.grip * (car.offTrack ? 0.45 : 1);
-  const decay = Math.exp(-gripRate * dt);
-  sideX *= decay;
-  sideY *= decay;
-  car.sliding = Math.hypot(sideX, sideY) > 90 && speedRatio > 0.35;
+  // Grass is slow and dusty; the wall is further out than the asphalt edge.
+  const near0 = track.nearest(car.x, car.y, car.lastIndex);
+  const halfW = track.width / 2;
+  car.offTrack = near0.dist > halfW - 6;
+  if (car.offTrack) vf -= vf * 1.1 * dt;
 
-  // Drag: light on asphalt, heavy on grass and gravel.
-  const drag = car.offTrack ? RACE.offTrackDrag : RACE.onTrackDrag;
-  forward *= Math.exp(-drag * dt * 0.55);
+  // Grip kills sideways slide; a loose car keeps sliding and leaves marks.
+  const keep = Math.exp(-car.grip * 5.2 * dt);
+  vl *= keep;
+  car.drifting = Math.abs(vl) > 55 && spd > 180;
 
-  const nfx = Math.cos(car.heading);
-  const nfy = Math.sin(car.heading);
-  car.vx = nfx * forward + sideX;
-  car.vy = nfy * forward + sideY;
+  // Recompose the velocity in the new heading frame, then move.
+  const nfx = Math.cos(car.angle);
+  const nfy = Math.sin(car.angle);
+  const nrx = -nfy;
+  const nry = nfx;
+  car.vx = nfx * vf + nrx * vl;
+  car.vy = nfy * vf + nry * vl;
   car.x += car.vx * dt;
   car.y += car.vy * dt;
 
-  // Runoff: the car may stray onto the grass past the asphalt edge, where
-  // drag bleeds its speed, but a hard wall at the runoff's end pushes it
-  // back with a scrape.
-  const near = nearestSample(track, car.x, car.y, car.sample);
-  car.sample = near.index;
-  const half = track.width / 2 + 60;
-  if (near.dist > half) {
-    const cx = track.samples[near.index][0];
-    const cy = track.samples[near.index][1];
-    const dx = car.x - cx;
-    const dy = car.y - cy;
-    const len = Math.hypot(dx, dy) || 1;
-    const push = near.dist - half;
-    car.x -= (dx / len) * push;
-    car.y -= (dy / len) * push;
-    // Kill the outward velocity, keep the along-track part.
-    const outward = (car.vx * dx + car.vy * dy) / len;
-    if (outward > 0) {
-      car.vx -= (dx / len) * outward * 1.4;
-      car.vy -= (dy / len) * outward * 1.4;
-      car.scrape = 1;
+  // The wall: clamp the car to the verge and kill the outward velocity.
+  const near = track.nearest(car.x, car.y, car.lastIndex);
+  const wallAt = halfW + 60;
+  const limit = wallAt - 14;
+  car.scraping = false;
+  if (near.dist > limit) {
+    const p = track.points[near.index];
+    let dx = car.x - p.x;
+    let dy = car.y - p.y;
+    const d = Math.max(1, Math.hypot(dx, dy));
+    dx /= d;
+    dy /= d;
+    car.x = p.x + dx * limit;
+    car.y = p.y + dy * limit;
+    const vn = car.vx * dx + car.vy * dy;
+    if (vn > 0) {
+      car.vx -= dx * vn * 1.35;
+      car.vy -= dy * vn * 1.35;
+    }
+    car.vx *= 0.62;
+    car.vy *= 0.62;
+    car.scraping = true;
+    if (fxSink && rand() < 0.6) {
+      fxSink.sparks.push({
+        x: car.x + dx * 14,
+        y: car.y + dy * 14,
+        vx: (rand() - 0.5) * 260,
+        vy: (rand() - 0.5) * 260,
+        life: 0.35,
+        maxLife: 0.35,
+      });
     }
   }
-  car.offTrack = near.dist > track.width / 2 - 10;
-  if (car.scrape > 0) car.scrape = Math.max(0, car.scrape - dt * 3);
 
-  // Progress: the sample index only ever moves a little per frame, so a
-  // corner cut cannot jump the lap counter.
-  const d = indexDelta(track, car._prevSample ?? near.index, near.index);
-  if (Math.abs(d) < 60) {
-    car.progress += d * track.step;
+  // Tyre marks from the rear wheels while sliding.
+  if (car.drifting && fxSink) {
+    const bx = car.x - nfx * 15;
+    const by = car.y - nfy * 15;
+    for (const side of [-9, 9]) {
+      fxSink.marks.push({
+        x: bx + nrx * side,
+        y: by + nry * side,
+        angle: car.angle,
+        life: 1,
+      });
+    }
+    if (fxSink.marks.length > 420) fxSink.marks.splice(0, fxSink.marks.length - 420);
   }
-  car._prevSample = near.index;
+  // Dust when running wide on the grass.
+  if (car.offTrack && spd > 110 && fxSink && rand() < 0.5) {
+    fxSink.dust.push({
+      x: car.x - nfx * 16 + (rand() - 0.5) * 20,
+      y: car.y - nfy * 16 + (rand() - 0.5) * 20,
+      vx: (rand() - 0.5) * 40,
+      vy: (rand() - 0.5) * 40,
+      r: 7 + rand() * 9,
+      life: 0.7,
+      maxLife: 0.7,
+    });
+  }
 
-  // Lap bookkeeping: crossing the start line forward completes a lap.
-  const lapFloat = car.progress / track.length;
-  const lapNow = Math.floor(lapFloat) + 1;
-  if (lapNow > car.lap) {
-    car.lapTimes.push(time - car.lapStart);
-    car.lapStart = time;
-    car.lap = lapNow;
+  // Progress and laps. A lap counts when the start line is crossed moving
+  // forward after the car has covered more than half the loop, so cutting
+  // the line (or reversing across it) gains nothing.
+  const idx = near.index;
+  const total = track.count;
+  let delta = (idx - car.lastIndex) % total;
+  if (delta < 0) delta += total;
+  if (delta > total / 2) delta -= total;
+  if (delta > 0) {
+    car.maxIndex = Math.max(car.maxIndex, idx);
+    if (car.lastIndex > total * 0.75 && idx < total * 0.25 && car.maxIndex > total * 0.5) {
+      car.lapsDone += 1;
+      const lapTime = time - car.lapStart;
+      car.lapTimes.push(lapTime);
+      if (lapTime < car.bestLap) car.bestLap = lapTime;
+      car.lapStart = time;
+      car.maxIndex = 0;
+      if (car.lapsDone >= LAPS) {
+        car.finished = true;
+        car.finishTime = time;
+      }
+    }
   }
-  if (car.lap > RACE.laps && !car.finished) {
-    car.finished = true;
-    car.finishTime = time;
-  }
-
-  // Trail: remember the rear axle while sliding or at speed, for tyre marks.
-  if (car.sliding || speedRatio > 0.5) {
-    car.trail.push({ x: car.x - nfx * 16, y: car.y - nfy * 16, a: car.sliding ? 0.5 : 0.22 });
-    if (car.trail.length > 90) car.trail.shift();
-  } else if (car.trail.length > 0) {
-    car.trail.shift();
-  }
-  for (const t of car.trail) t.a *= 0.995;
+  car.lastIndex = idx;
+  car.dist = track.distAt(idx);
+  car.totalDist = car.lapsDone * track.length + car.dist;
+  car.lap = Math.min(car.lapsDone + 1, LAPS);
 }
 
-// Keep two cars from overlapping: push both apart along the line between them.
-export function separateCars(a, b) {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const d = Math.hypot(dx, dy);
-  const min = 34;
-  if (d === 0 || d >= min) return;
-  const push = (min - d) / 2;
-  const nx = dx / d;
-  const ny = dy / d;
-  a.x -= nx * push;
-  a.y -= ny * push;
-  b.x += nx * push;
-  b.y += ny * push;
-  // Trade a little speed along the push so a shunt reads as a shunt.
-  const av = a.vx * nx + a.vy * ny;
-  const bv = b.vx * nx + b.vy * ny;
-  const swap = (av + bv) / 2;
-  a.vx += nx * (swap - av) * 0.4;
-  a.vy += ny * (swap - av) * 0.4;
-  b.vx += nx * (swap - bv) * 0.4;
-  b.vy += ny * (swap - bv) * 0.4;
-}
-
-// --- The rival AI ----------------------------------------------------------
-// Each rival chases a point ahead on the centreline, brakes for the worst
-// corner it can see coming, and carries its own skill and nerve: a nervous
-// driver lifts earlier, a skilled one brakes later. A gentle rubber band
-// keeps the field close for a whole race without ever deciding it.
-
-export function makeAiDriver(rival, rng) {
-  return {
-    rival,
-    rng,
-    wobble: 0,
-    nextWobble: 0,
-  };
-}
-
-export function driveAi(driver, car, track, playerProgress, time, dt) {
-  const s = car.spec;
-  const { rival, rng } = driver;
-  const speed = Math.hypot(car.vx, car.vy);
-  const lookAhead = 90 + speed * 0.55;
-  const target = pointAhead(track, car.sample, lookAhead);
-  // A little wander so rivals do not all trace the same perfect line.
-  if (time > driver.nextWobble) {
-    driver.wobble = (rng() - 0.5) * 34;
-    driver.nextWobble = time + 0.7 + rng() * 0.9;
-  }
-  const tx = target.x - Math.sin(target.heading) * driver.wobble;
-  const ty = target.y + Math.cos(target.heading) * driver.wobble;
+/**
+ * The rival AI: steer at a lookahead point on the racing line, brake for the
+ * corner ahead, and rubber-band gently to the player so the field stays
+ * close for the whole race. `ai` is { skill, nerve, offset }.
+ */
+export function aiInput(car, track, player, ai) {
+  const spd = forwardSpeed(car);
+  const look = 70 + Math.abs(spd) * 0.38;
+  const target = track.pointAt(car.dist + look);
+  const normal = track.normalAt(car.dist + look);
+  const tx = target.x + normal.x * ai.offset;
+  const ty = target.y + normal.y * ai.offset;
   const want = Math.atan2(ty - car.y, tx - car.x);
-  const steerErr = wrapAngle(want - car.heading);
-  const steer = Math.max(-1, Math.min(1, steerErr * 2.4));
+  const diff = wrapAngle(want - car.angle);
+  const steer = clamp(diff * 2.4, -1, 1);
 
-  // Corner speed: the sharpest bend in the next stretch sets the target.
-  const sharp = curvatureAhead(track, car.sample, 140 + speed * 0.9);
-  const cornerSpeed = sharp < 1e-5 ? s.topSpeed : Math.min(s.topSpeed, 1.05 / Math.sqrt(sharp) * 34);
-  let targetSpeed = Math.min(s.topSpeed, cornerSpeed * rival.skill);
-  // Nerve: a cautious driver lifts well before the corner, a brave one not.
-  targetSpeed *= 0.92 + rival.nerve * 0.08;
-  // Rubber band: a rival adrift behind gains a little, one way ahead eases off.
-  const gap = playerProgress - car.progress;
-  if (gap > RACE.rubberBand) targetSpeed *= 1.07;
-  else if (gap < -RACE.rubberBand) targetSpeed *= 0.94;
-
-  const throttle = speed < targetSpeed ? 1 : 0;
-  const brake = speed > targetSpeed * 1.12;
-  return { throttle, brake, steer };
+  // Corner speed: the more the track turns ahead, the slower the target.
+  const curve = track.curvatureAhead(car.dist, 190);
+  let targetSpeed = car.topSpeed * ai.skill;
+  targetSpeed *= 1 - Math.min(0.5, curve * 0.55);
+  targetSpeed *= 1 + (ai.nerve - 0.75) * 0.12;
+  // Rubber band: catch up when behind, ease off when ahead.
+  if (player) {
+    const gap = player.totalDist - car.totalDist;
+    if (gap > 0) targetSpeed *= 1 + Math.min(0.09, gap / 4500);
+    else targetSpeed *= 1 - Math.min(0.05, -gap / 7000);
+  }
+  const throttle = spd < targetSpeed ? 1 : 0;
+  const brake = spd > targetSpeed * 1.07 ? 0.85 : 0;
+  return { steer, throttle, brake };
 }

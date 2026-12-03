@@ -1,91 +1,73 @@
-// Keyboard and mouse input. The car answers to arrows or WASD; the menus
-// answer to both keys and clicks, so the whole game is playable either way.
-// Every frame the game reads a fresh snapshot: held keys, keys pressed
-// exactly once since the last frame, and the latest mouse click.
+// Keyboard state: held keys and edge-triggered presses. The game reads the
+// axes every step and consumes presses (menu moves, pause) once per frame.
 
-export function createInput(canvas) {
-  const held = new Set();
-  const pressed = new Set();
-  let click = null;
-  let mouse = { x: 0, y: 0 };
+export class Input {
+  constructor() {
+    this.down = new Set();
+    this.pressed = new Set();
+    this.onKeyDown = (e) => {
+      if (e.repeat) return;
+      this.down.add(e.code);
+      this.pressed.add(e.code);
+      // Keep the page from scrolling on the keys the game owns.
+      if (
+        e.code === 'ArrowUp' ||
+        e.code === 'ArrowDown' ||
+        e.code === 'ArrowLeft' ||
+        e.code === 'ArrowRight' ||
+        e.code === 'Space'
+      ) {
+        e.preventDefault();
+      }
+    };
+    this.onKeyUp = (e) => {
+      this.down.delete(e.code);
+    };
+  }
 
-  const KEYMAP = {
-    ArrowUp: 'up',
-    KeyW: 'up',
-    ArrowDown: 'down',
-    KeyS: 'down',
-    ArrowLeft: 'left',
-    KeyA: 'left',
-    ArrowRight: 'right',
-    KeyD: 'right',
-    Space: 'brake',
-    Enter: 'confirm',
-    KeyR: 'restart',
-    Escape: 'escape',
-    KeyM: 'mute',
-    KeyP: 'pause',
-  };
+  attach() {
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+  }
 
-  function onKeyDown(e) {
-    const action = KEYMAP[e.code];
-    if (!action) return;
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
-      e.preventDefault();
+  detach() {
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+  }
+
+  /** Whether a key is held right now. */
+  is(code) {
+    return this.down.has(code);
+  }
+
+  /** Whether a key was pressed since the last frame; consumes the press. */
+  take(code) {
+    if (this.pressed.has(code)) {
+      this.pressed.delete(code);
+      return true;
     }
-    if (!held.has(action)) pressed.add(action);
-    held.add(action);
-  }
-  function onKeyUp(e) {
-    const action = KEYMAP[e.code];
-    if (action) held.delete(action);
-  }
-  function onMouseMove(e) {
-    const rect = canvas.getBoundingClientRect();
-    mouse = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-  }
-  function onMouseDown(e) {
-    const rect = canvas.getBoundingClientRect();
-    mouse = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-    click = { x: mouse.x, y: mouse.y };
+    return false;
   }
 
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  canvas.addEventListener('mousemove', onMouseMove);
-  canvas.addEventListener('mousedown', onMouseDown);
+  /** Clear edge presses at the end of a frame. */
+  endFrame() {
+    this.pressed.clear();
+  }
 
-  return {
-    // True while the action's key is down.
-    isDown(action) {
-      return held.has(action);
-    },
-    // True once, on the frame the key went down.
-    wasPressed(action) {
-      return pressed.has(action);
-    },
-    // The mouse position in canvas pixels, scaled for the canvas backing store.
-    mouse() {
-      return mouse;
-    },
-    // The click since the last frame, if any, then forgotten.
-    takeClick() {
-      const c = click;
-      click = null;
-      return c;
-    },
-    // Steering: -1 (left) .. 1 (right), from keys.
-    steer() {
-      return (held.has('right') ? 1 : 0) - (held.has('left') ? 1 : 0);
-    },
-    throttle() {
-      return held.has('up') ? 1 : 0;
-    },
-    braking() {
-      return held.has('down') || held.has('brake');
-    },
-    // Called at the end of each frame: one-shot presses expire.
-    endFrame() {
-      pressed.clear();
-    },
-  };
+  /** Steering axis: -1 (left) to 1 (right). */
+  steerAxis() {
+    const left = this.is('ArrowLeft') || this.is('KeyA');
+    const right = this.is('ArrowRight') || this.is('KeyD');
+    return (right ? 1 : 0) - (left ? 1 : 0);
+  }
+
+  /** Throttle held: ArrowUp / W. */
+  throttle() {
+    return this.is('ArrowUp') || this.is('KeyW') ? 1 : 0;
+  }
+
+  /** Brake held: Space / ArrowDown / S. */
+  brake() {
+    return this.is('Space') || this.is('ArrowDown') || this.is('KeyS') ? 1 : 0;
+  }
 }

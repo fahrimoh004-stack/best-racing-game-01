@@ -1,12 +1,10 @@
-// Track geometry: a closed Catmull-Rom loop through the circuit's control
-// points, sampled into a dense centreline with a distance table, a curvature
-// table, and a windowed nearest-sample lookup the cars use every frame.
-// The windowed lookup is what stops a car teleporting its lap progress by
-// cutting a corner: the nearest sample must sit near the previous one.
+// Centreline geometry for a circuit: a closed Catmull-Rom loop smoothed
+// into sample points, with cumulative distance, tangents and the queries the
+// cars need (nearest point, point at a distance, curvature ahead).
+// Pure geometry: no DOM, no canvas, so a race can be simulated headlessly.
 
-const SAMPLES = 900;
-
-function catmullRom(p0, p1, p2, p3, t) {
+/** One Catmull-Rom step between p1 and p2, with p0 before and p3 after. */
+function catmull(p0, p1, p2, p3, t) {
   const t2 = t * t;
   const t3 = t2 * t;
   const x =
@@ -21,136 +19,122 @@ function catmullRom(p0, p1, p2, p3, t) {
       (-p0[1] + p2[1]) * t +
       (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 +
       (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
-  return [x, y];
+  return { x, y };
 }
 
-export function buildTrack(def) {
-  const pts = def.points;
-  const n = pts.length;
-  const raw = [];
-  const perSegment = Math.max(4, Math.round(SAMPLES / n));
+/** Smooth a closed control-point loop into evenly spaced samples. */
+function sampleLoop(points, perSegment = 24) {
+  const n = points.length;
+  const out = [];
   for (let i = 0; i < n; i++) {
-    const p0 = pts[(i - 1 + n) % n];
-    const p1 = pts[i];
-    const p2 = pts[(i + 1) % n];
-    const p3 = pts[(i + 2) % n];
-    for (let k = 0; k < perSegment; k++) {
-      raw.push(catmullRom(p0, p1, p2, p3, k / perSegment));
+    const p0 = points[(i - 1 + n) % n];
+    const p1 = points[i];
+    const p2 = points[(i + 1) % n];
+    const p3 = points[(i + 2) % n];
+    for (let j = 0; j < perSegment; j++) {
+      out.push(catmull(p0, p1, p2, p3, j / perSegment));
     }
   }
-  // Resample to even spacing so "one sample ahead" means the same distance
-  // everywhere on the loop.
-  const cum = [0];
-  for (let i = 1; i <= raw.length; i++) {
-    const a = raw[i - 1];
-    const b = raw[i % raw.length];
-    cum.push(cum[i - 1] + Math.hypot(b[0] - a[0], b[1] - a[1]));
-  }
-  const total = cum[raw.length];
-  const count = SAMPLES;
-  const step = total / count;
-  const samples = [];
-  let seg = 0;
-  for (let i = 0; i < count; i++) {
-    const d = i * step;
-    while (seg < raw.length - 1 && cum[seg + 1] < d) seg++;
-    const a = raw[seg];
-    const b = raw[(seg + 1) % raw.length];
-    const segLen = Math.max(1e-6, cum[seg + 1] - cum[seg]);
-    const f = (d - cum[seg]) / segLen;
-    samples.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
-  }
-  // Heading and curvature per sample. Curvature is the turn rate ahead,
-  // which the AI reads to decide when to brake. Headings are all computed
-  // first: the curvature of sample i reads heading[i + 1], which must
-  // already exist.
-  const heading = new Float64Array(count);
-  for (let i = 0; i < count; i++) {
-    const a = samples[(i - 1 + count) % count];
-    const b = samples[(i + 1) % count];
-    heading[i] = Math.atan2(b[1] - a[1], b[0] - a[0]);
-  }
-  const curve = new Float64Array(count);
-  for (let i = 0; i < count; i++) {
-    let dh = heading[(i + 1) % count] - heading[i];
-    while (dh > Math.PI) dh -= 2 * Math.PI;
-    while (dh < -Math.PI) dh += 2 * Math.PI;
-    curve[i] = Math.abs(dh) / step;
-  }
-  // Smooth the curvature so one noisy sample cannot slam the brakes.
-  const smooth = new Float64Array(count);
-  for (let i = 0; i < count; i++) {
-    let s = 0;
-    for (let k = -4; k <= 4; k++) s += curve[(i + k + count) % count];
-    smooth[i] = s / 9;
-  }
-  return {
-    def,
-    samples,
-    heading,
-    curve: smooth,
-    count,
-    length: total,
-    step,
-    width: def.width,
-  };
+  return out;
 }
 
-// Nearest centreline sample to (x, y), searched only in a window around
-// `hint` so progress can only move as fast as the car itself does.
-export function nearestSample(track, x, y, hint) {
-  const { samples, count } = track;
-  const window = 48;
-  let best = hint;
-  let bestD = Infinity;
-  for (let k = -window; k <= window; k++) {
-    const i = (hint + k + count) % count;
-    const s = samples[i];
-    const d = (s[0] - x) * (s[0] - x) + (s[1] - y) * (s[1] - y);
-    if (d < bestD) {
-      bestD = d;
-      best = i;
+/** Wrap an angle to (-PI, PI]. */
+export function wrapAngle(a) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a <= -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+export class Track {
+  constructor(circuit) {
+    this.id = circuit.id;
+    this.name = circuit.name;
+    this.width = circuit.width;
+    this.points = sampleLoop(circuit.points, 24);
+    this.count = this.points.length;
+    // Cumulative distance along the loop; cum[i] is the distance at point i.
+    this.cum = new Array(this.count + 1);
+    this.cum[0] = 0;
+    for (let i = 0; i < this.count; i++) {
+      const a = this.points[i];
+      const b = this.points[(i + 1) % this.count];
+      this.cum[i + 1] = this.cum[i] + Math.hypot(b.x - a.x, b.y - a.y);
     }
+    this.length = this.cum[this.count];
   }
-  // If the window found nothing close (a fresh spawn, a reset), fall back
-  // to a full scan once.
-  if (bestD > track.width * track.width) {
-    for (let i = 0; i < count; i++) {
-      const s = samples[i];
-      const d = (s[0] - x) * (s[0] - x) + (s[1] - y) * (s[1] - y);
+
+  /** Distance along the loop at sample `index`. */
+  distAt(index) {
+    return this.cum[((index % this.count) + this.count) % this.count];
+  }
+
+  /** The centreline point and tangent angle at distance `d` along the loop. */
+  pointAt(d) {
+    let dist = ((d % this.length) + this.length) % this.length;
+    // Binary search the segment holding `dist`.
+    let lo = 0;
+    let hi = this.count;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.cum[mid] <= dist) lo = mid + 1;
+      else hi = mid;
+    }
+    const i = Math.max(0, lo - 1);
+    const j = (i + 1) % this.count;
+    const segLen = this.cum[i + 1] - this.cum[i];
+    const t = segLen > 0 ? (dist - this.cum[i]) / segLen : 0;
+    const a = this.points[i];
+    const b = this.points[j];
+    const x = a.x + (b.x - a.x) * t;
+    const y = a.y + (b.y - a.y) * t;
+    return { x, y, angle: Math.atan2(b.y - a.y, b.x - a.x) };
+  }
+
+  /** The tangent angle at distance `d`. */
+  angleAt(d) {
+    return this.pointAt(d).angle;
+  }
+
+  /** The left-hand normal at distance `d` (unit vector). */
+  normalAt(d) {
+    const a = this.angleAt(d);
+    return { x: -Math.sin(a), y: Math.cos(a) };
+  }
+
+  /**
+   * How much the track turns over the next `span` units from distance `d`,
+   * as an absolute angle in radians. The AI uses it to pick a corner speed.
+   */
+  curvatureAhead(d, span = 190) {
+    const a0 = this.angleAt(d);
+    const a1 = this.angleAt(d + span);
+    return Math.abs(wrapAngle(a1 - a0));
+  }
+
+  /**
+   * The nearest centreline sample to (x, y). `hint` is the sample index from
+   * the last call: cars move a little per step, so a window around the hint
+   * is almost always enough, and the full scan only runs after a jump.
+   */
+  nearest(x, y, hint = -1) {
+    const n = this.count;
+    let best = -1;
+    let bestD = Infinity;
+    const test = (i) => {
+      const p = this.points[i];
+      const dx = p.x - x;
+      const dy = p.y - y;
+      const d = dx * dx + dy * dy;
       if (d < bestD) {
         bestD = d;
         best = i;
       }
+    };
+    if (hint >= 0) {
+      for (let k = -48; k <= 48; k++) test((hint + k + n) % n);
+      if (bestD < 300 * 300) return { index: best, dist: Math.sqrt(bestD) };
     }
+    for (let i = 0; i < n; i++) test(i);
+    return { index: best, dist: Math.sqrt(bestD) };
   }
-  return { index: best, dist: Math.sqrt(bestD) };
-}
-
-// Signed step of the sample index from `from` to `to` along the loop.
-export function indexDelta(track, from, to) {
-  let d = to - from;
-  const half = track.count / 2;
-  if (d > half) d -= track.count;
-  if (d < -half) d += track.count;
-  return d;
-}
-
-// How sharp the road ahead is, as the worst curvature over the next
-// `aheadPx` pixels of centreline. 0 is a straight, higher is a hairpin.
-export function curvatureAhead(track, index, aheadPx) {
-  const steps = Math.max(1, Math.round(aheadPx / track.step));
-  let worst = 0;
-  for (let k = 0; k < steps; k++) {
-    const c = track.curve[(index + k) % track.count];
-    if (c > worst) worst = c;
-  }
-  return worst;
-}
-
-// Point on the centreline `aheadPx` beyond sample `index`, plus its heading.
-export function pointAhead(track, index, aheadPx) {
-  const steps = Math.round(aheadPx / track.step);
-  const i = (index + steps) % track.count;
-  return { x: track.samples[i][0], y: track.samples[i][1], heading: track.heading[i] };
 }

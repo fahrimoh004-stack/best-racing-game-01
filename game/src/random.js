@@ -1,7 +1,7 @@
-// A tiny seeded generator (mulberry32) so a race, a screenshot or a replay
-// can be reproduced exactly from one number, and so the game can still roll
-// fresh randomness from the clock when nobody asks for a seed.
+// Seeded random helpers. Everything the game randomises comes from one of
+// these, so a race with a fixed seed plays out the same way every time.
 
+/** mulberry32: a small fast seeded PRNG returning a float in [0, 1). */
 export function makeRng(seed) {
   let a = seed >>> 0;
   return function next() {
@@ -13,6 +13,17 @@ export function makeRng(seed) {
   };
 }
 
-export function pickSeed() {
-  return (Date.now() % 2147483647) >>> 0;
+/** A float in [min, max). */
+export function range(rng, min, max) {
+  return min + rng() * (max - min);
+}
+
+/** An integer in [min, max). */
+export function int(rng, min, max) {
+  return min + Math.floor(rng() * (max - min));
+}
+
+/** One element of an array, uniformly. */
+export function pick(rng, arr) {
+  return arr[Math.floor(rng() * arr.length)];
 }
