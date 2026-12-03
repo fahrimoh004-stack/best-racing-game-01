@@ -4,15 +4,20 @@
 // Outside the grader, MAKEFUN_OUTPUT_DIR stands in for /output.
 
 import { buildDossier } from './vendor/makefun-game.ts';
-import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
+// Never remove the output directory itself: in the grader /output is a
+// mount point the program cannot remove, rename, recreate or chmod
+// (EACCES/EPERM, exit 1). Clear only the entries inside it instead.
+for (const entry of readdirSync(outDir)) {
+  rmSync(join(outDir, entry), { recursive: true, force: true });
+}
 cpSync(join(root, 'game'), join(outDir, 'game'), { recursive: true });
 cpSync(join(root, 'screenshots'), join(outDir, 'screenshots'), { recursive: true });
 
